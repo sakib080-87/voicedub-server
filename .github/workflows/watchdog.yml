@@ -1,0 +1,38 @@
+name: watchdog
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Run start.sh even if the published URL is healthy"
+        required: false
+        default: "0"
+permissions:
+  contents: write
+concurrency:
+  group: watchdog
+  cancel-in-progress: false
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install lightning-sdk
+        run: pip install -q lightning-sdk
+      - name: Check / restart Studio and publish URL
+        env:
+          LIGHTNING_API_KEY: ${{ secrets.LIGHTNING_API_KEY }}
+          VD_FORCE: ${{ github.event.inputs.force }}
+        run: python watchdog/watchdog.py
+      - name: Commit server.json if changed
+        if: always()
+        run: |
+          git config user.name "voicedub-watchdog"
+          git config user.email "watchdog@users.noreply.github.com"
+          git add server.json
+          git diff --cached --quiet || (git commit -m "server.json: $(jq -r '.status+" "+.base_url' server.json)" && git pull --rebase -q && git push -q)
