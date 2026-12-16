@@ -43,52 +43,79 @@ def get_studio():
         except Exception as e: errs.append(f"{kw}: {e}")
     raise RuntimeError("could not open studio: " + " | ".join(errs))
 
+def read_url(s):
+    """public_url.json is written by start.sh on the Studio's persistent disk; read it through the files API
+    (service accounts may not run commands in a Studio)."""
+    for path in ("vd/public_url.json", "/teamspace/studios/this_studio/vd/public_url.json"):
+        try:
+            if os.path.exists("pu.json"): os.remove("pu.json")
+            s.download_file(path, "pu.json")
+            return json.load(open("pu.json")).get("base_url", "")
+        except Exception as e:
+            log("read", path, "->", str(e)[:200])
+    return ""
+
+def wait_for_url(s, minutes):
+    end = time.time() + minutes * 60; last = ""
+    while time.time() < end:
+        u = read_url(s)
+        if u and u != last: log("studio reports", u); last = u
+        if u and healthy(u): return u
+        time.sleep(20)
+    return ""
+
+def ensure_running(s):
+    st = str(s.status); log("studio status:", st, "machine:", s.machine)
+    if "Running" in st: return True
+    m = str(s.machine or "")
+    if m and not re.search(r"cpu", m, re.I):
+        publish("", "down", "studio machine is not the free CPU; refusing to start"); log("REFUSING: machine", m); return False
+    publish("", "restarting", "studio is starting")
+    for i in range(3):
+        try:
+            if "Pending" not in str(s.status) and "Running" not in str(s.status):
+                log("starting studio (saved free CPU machine)"); s.start()
+            break
+        except Exception as e:
+            log("start failed:", str(e)[:300]); time.sleep(30)
+    for i in range(60):
+        st = str(s.status)
+        if "Running" in st: break
+        time.sleep(10)
+    log("studio status now:", st)
+    return "Running" in st
+
 def main():
-    force = os.environ.get("VD_FORCE", "") == "1"
+    force = os.environ.get("VD_FORCE", "")
     try: published = json.load(open(OUT)).get("base_url", "")
     except Exception: published = ""
-    if not force and healthy(published):
+    if force not in ("1", "restart") and healthy(published):
         log("published URL healthy, nothing to do"); publish(published, "up"); return 0
     s = get_studio()
-    st = str(s.status); log("studio status:", st, "machine:", s.machine)
-    if "Running" not in st:
-        m = str(s.machine or "")
-        if m and not re.search(r"cpu", m, re.I):
-            publish("", "down", "studio machine is not the free CPU; refusing to start"); log("REFUSING: machine", m); return 2
-        publish("", "restarting", "studio is starting")
-        for i in range(3):
-            try:
-                if "Pending" not in str(s.status) and "Running" not in str(s.status):
-                    log("starting studio (saved free CPU machine)"); s.start()
-                break
-            except Exception as e:
-                log("start failed:", e); time.sleep(30)
+    if force == "restart":
+        log("forced restart test: stopping studio"); publish("", "restarting", "planned restart")
+        try: s.stop()
+        except Exception as e: log("stop failed:", str(e)[:300])
         for i in range(60):
-            st = str(s.status)
-            if "Running" in st: break
-            time.sleep(10)
-        log("studio status now:", st)
-        try: s.auto_sleep = False
-        except Exception as e: log("auto_sleep not changed:", str(e)[:150])
-    url = ""
-    for attempt in range(3):
+            if "Stopped" in str(s.status): break
+            time.sleep(5)
+        log("status after stop:", s.status)
+    if not ensure_running(s): return 2
+    # on_start.sh in the Studio launches start.sh (+ keeper) by itself; just wait for its URL
+    url = wait_for_url(s, 15)
+    if url: publish(url, "up"); return 0
+    if force != "restart" and os.environ.get("VD_ALLOW_RESTART", "1") == "1":
+        log("no healthy URL after 15 min -> restarting the Studio once")
         try:
-            try: out = s.run(START)
-            except Exception as e:
-                if "No such file" in str(e) or "not found" in str(e).lower():
-                    s.run(BOOTSTRAP); out = s.run(START)
-                else: raise
-            log("start.sh output:\n" + out)
-            m = re.findall(r"PUBLIC_URL=(https://\S+)", out)
-            url = m[-1] if m else ""
-        except Exception as e:
-            log("run failed:", str(e)[:400])
-        if url:
-            for i in range(12):
-                if healthy(url): publish(url, "up"); return 0
-                time.sleep(10)
-        time.sleep(20)
-    publish(url, "starting", "server not healthy yet")
+            s.stop()
+            for i in range(60):
+                if "Stopped" in str(s.status): break
+                time.sleep(5)
+        except Exception as e: log("stop failed:", str(e)[:300])
+        if ensure_running(s):
+            url = wait_for_url(s, 15)
+            if url: publish(url, "up"); return 0
+    publish(read_url(s), "starting", "server not healthy yet")
     return 1
 
 if __name__ == "__main__":
