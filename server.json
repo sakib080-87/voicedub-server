@@ -1,7 +1,7 @@
 {
-  "base_url": "",
-  "status": "starting",
+  "base_url": "https://gender-oakland-ken-aquatic.trycloudflare.com",
+  "status": "up",
   "host": "lightning-studio+cloudflared",
-  "note": "initial",
-  "updated": "2026-12-16T10:30:00Z"
+  "note": "set manually",
+  "updated": "2026-12-16T11:28:00Z"
 }
