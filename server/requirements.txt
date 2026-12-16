@@ -1,0 +1,18 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.5.1+cpu
+torchaudio==2.5.1+cpu
+coqui-tts==0.24.2
+transformers<4.50
+faster-whisper==1.1.1
+deep-translator
+pydub
+demucs
+edge-tts>=7.0
+requests
+numpy<2
+fastapi
+uvicorn[standard]
+python-multipart
+librosa
+soundfile
+num2words
