@@ -16,13 +16,13 @@ exec 9>"$VD/.start.lock"; flock -w 900 9 || { log "another start.sh is running";
 
 # 1) code update (best effort; keeps the old copy if GitHub is unreachable)
 if [ "${VD_NO_PULL:-0}" != 1 ]; then
-  for f in app.py start.sh requirements.txt; do
+  for f in app.py start.sh requirements.txt keeper.sh; do
     if curl -fsSL --max-time 30 "$RAW/$f?t=$(date +%s)" -o "$VD/app/$f.new" && [ -s "$VD/app/$f.new" ]; then
       if ! cmp -s "$VD/app/$f.new" "$VD/app/$f"; then mv "$VD/app/$f.new" "$VD/app/$f"; log "updated $f"; [ "$f" = app.py ] && CODE_CHANGED=1; else rm -f "$VD/app/$f.new"; fi
     fi
   done
 fi
-chmod +x "$VD/app/start.sh" 2>/dev/null
+chmod +x "$VD/app/start.sh" "$VD/app/keeper.sh" 2>/dev/null
 
 # 2) one-time installs
 if [ ! -x "$VD/bin/ffmpeg" ]; then
@@ -52,19 +52,30 @@ if [ "${CODE_CHANGED:-0}" = 1 ] && healthy http://127.0.0.1:8000; then
     log "code changed -> restarting uvicorn"; pkill -f "uvicorn app:app" ; sleep 3
   fi
 fi
-if ! healthy http://127.0.0.1:8000; then
-  pkill -f "uvicorn app:app" 2>/dev/null; sleep 1
-  log "starting uvicorn"
-  cd "$VD/app" && setsid nohup "$VD/venv/bin/uvicorn" app:app --host 0.0.0.0 --port 8000 --timeout-keep-alive 75 \
-     >>"$VD/logs/server.log" 2>&1 < /dev/null &
-  for i in $(seq 1 90); do healthy http://127.0.0.1:8000 && break; sleep 2; done
-  healthy http://127.0.0.1:8000 && log "uvicorn up" || log "uvicorn NOT healthy (see $VD/logs/server.log)"
+# restart uvicorn only if its process is gone, or it failed 5 checks in a row (a busy dub can slow replies)
+UF="$VD/.uv_fail"
+if healthy http://127.0.0.1:8000; then echo 0 > "$UF"
+else
+  n=$(( $(cat "$UF" 2>/dev/null || echo 0) + 1 )); echo $n > "$UF"
+  if ! pgrep -f "uvicorn app:app" >/dev/null || [ $n -ge 5 ]; then
+    pkill -f "uvicorn app:app" 2>/dev/null; sleep 1
+    log "starting uvicorn (fail count $n)"
+    cd "$VD/app" && setsid nohup "$VD/venv/bin/uvicorn" app:app --host 0.0.0.0 --port 8000 --timeout-keep-alive 75 \
+       >>"$VD/logs/server.log" 2>&1 < /dev/null &
+    for i in $(seq 1 90); do healthy http://127.0.0.1:8000 && break; sleep 2; done
+    healthy http://127.0.0.1:8000 && { log "uvicorn up"; echo 0 > "$UF"; } || log "uvicorn NOT healthy (see $VD/logs/server.log)"
+  fi
 fi
 
-# 4) public tunnel (cloudflared quick tunnel, no account)
+# 4) public tunnel (cloudflared quick tunnel, no account). New tunnel only if cloudflared died or the URL failed 3 checks in a row.
 URL=$(cat "$VD/public_url.txt" 2>/dev/null)
-if [ -z "$URL" ] || ! pgrep -f "cloudflared tunnel" >/dev/null || ! healthy "$URL"; then
-  sleep 5; if [ -n "$URL" ] && pgrep -f "cloudflared tunnel" >/dev/null && healthy "$URL"; then :; else
+TF="$VD/.tunnel_fail"
+NEED=0
+if [ -z "$URL" ] || ! pgrep -f "cloudflared tunnel" >/dev/null; then NEED=1
+elif healthy "$URL"; then echo 0 > "$TF"
+elif ! healthy http://127.0.0.1:8000; then :   # server itself is down; tunnel is not the problem
+else n=$(( $(cat "$TF" 2>/dev/null || echo 0) + 1 )); echo $n > "$TF"; [ $n -ge 3 ] && NEED=1; fi
+if [ $NEED = 1 ]; then
   pkill -f "cloudflared tunnel" 2>/dev/null; sleep 1
   log "starting cloudflared"
   : > "$VD/logs/cf.log"
@@ -72,9 +83,14 @@ if [ -z "$URL" ] || ! pgrep -f "cloudflared tunnel" >/dev/null || ! healthy "$UR
   URL=""
   for i in $(seq 1 60); do URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$VD/logs/cf.log" | head -1); [ -n "$URL" ] && break; sleep 1; done
   if [ -n "$URL" ]; then
-    echo "$URL" > "$VD/public_url.txt"; log "tunnel $URL"
+    echo "$URL" > "$VD/public_url.txt"; echo 0 > "$TF"; log "tunnel $URL"
     for i in $(seq 1 30); do healthy "$URL" && break; sleep 2; done
   else log "cloudflared did not give a URL"; fi
-  fi
+fi
+[ -n "$URL" ] && printf '{"base_url":"%s","updated":"%s"}\n' "$URL" "$(date -u +%FT%TZ)" > "$VD/public_url.json"
+
+# 5) keeper: re-checks every minute and restarts uvicorn / the tunnel if they die (no API access needed from outside)
+if [ "${VD_IN_KEEPER:-0}" != 1 ] && [ -f "$VD/app/keeper.sh" ] && ! pgrep -f "vd/app/keeper.sh" >/dev/null; then
+  log "starting keeper"; setsid nohup bash "$VD/app/keeper.sh" >>"$VD/logs/keeper.log" 2>&1 < /dev/null &
 fi
 echo "PUBLIC_URL=${URL}"
