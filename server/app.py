@@ -197,6 +197,40 @@ def xtts_say(text, lang, lat, speed=1.0, quality="fast"):
         out = m.inference(txt, lang, lat["g"], lat["s"], **kw)
     return np.asarray(out["wav"], dtype=np.float32)
 
+GROQ_KEY_FILE = os.environ.get("VD_GROQ_KEY_FILE", "/teamspace/studios/this_studio/vd/secrets/groq.key")
+LANG_NAMES = {"english": "en", "hindi": "hi", "spanish": "es", "french": "fr", "german": "de", "italian": "it", "portuguese": "pt",
+              "russian": "ru", "japanese": "ja", "korean": "ko", "chinese": "zh", "arabic": "ar", "urdu": "ur", "bengali": "bn",
+              "tamil": "ta", "telugu": "te", "marathi": "mr", "gujarati": "gu", "punjabi": "pa", "turkish": "tr", "dutch": "nl"}
+
+def groq_transcribe(w16, quality):
+    """Whisper on Groq's free API (fast). Returns (words, lang) or None to fall back to local faster-whisper."""
+    import requests
+    try: key = open(GROQ_KEY_FILE).read().strip()
+    except Exception: return None
+    if not key: return None
+    mp3 = w16[:-4] + ".mp3"
+    sh("ffmpeg", "-y", "-i", w16, "-ac", "1", "-ar", "16000", "-b:a", "48k", mp3)
+    if os.path.getsize(mp3) > 24 * 1024 * 1024: return None
+    model = "whisper-large-v3" if quality == "hq" else "whisper-large-v3-turbo"
+    for a in range(3):
+        try:
+            with open(mp3, "rb") as f:
+                r = requests.post("https://api.groq.com/openai/v1/audio/transcriptions", headers={"Authorization": "Bearer " + key},
+                                  files={"file": ("a.mp3", f, "audio/mpeg")},
+                                  data=[("model", model), ("response_format", "verbose_json"),
+                                        ("timestamp_granularities[]", "word"), ("timestamp_granularities[]", "segment")], timeout=300)
+            if r.status_code == 429 or r.status_code >= 500: time.sleep(3 * (a + 1)); continue
+            if r.status_code != 200: print("groq", r.status_code, r.text[:300]); return None
+            j = r.json()
+            words = [(float(x["start"]), float(x["end"]), " " + x["word"].strip()) for x in (j.get("words") or []) if x.get("word", "").strip()]
+            if not words:
+                words = [(float(x["start"]), float(x["end"]), " " + x["text"].strip()) for x in (j.get("segments") or []) if x.get("text", "").strip()]
+            lang = str(j.get("language") or "").lower()
+            return words, LANG_NAMES.get(lang, lang[:2] if len(lang) == 2 else lang)
+        except Exception as e:
+            print("groq error", e); time.sleep(2)
+    return None
+
 # ---------------------------------------------------------------- dub pipeline
 def run_job(jid, src, lang, opts):
     import numpy as np, soundfile as sf
@@ -219,24 +253,31 @@ def run_job(jid, src, lang, opts):
         a16 = sf.read(w16, dtype="float32")[0]
         total_ms = len(a16) / 16
         if keep:  # demucs in a parallel subprocess while we transcribe
-            sep_proc = subprocess.Popen([sys.executable, "-m", "demucs", "--two-stems=vocals", "-n", "htdemucs", "-j", "2",
+            sep_proc = subprocess.Popen(["nice", "-n", "10", sys.executable, "-m", "demucs", "--two-stems=vocals", "-n", "htdemucs", "-j", "2",
                                          "--segment", "7", "-o", w, wav], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         stage("transcribe", 8, "Transcribing speech")
         ts = time.time()
-        with _MLOCK:
-            load_asr()
-            try: src_lang = M.asr_small.detect_language(a16[:16000 * 30])[0]
-            except Exception as e: print("detect", e); src_lang = None
-            turbo = quality == "hq" or src_lang in ("hi", "ur", "bn", "ta", "te", "mr", "gu", "pa")
-            asr = load_asr(turbo)
-            segs, info = asr.transcribe(w16, batch_size=8, vad_filter=True, word_timestamps=True,
-                                        beam_size=5 if quality == "hq" else 1)
-            segs = list(segs)
-        words = []
-        for sg in segs:
-            for wd in (sg.words or []):
-                if wd.word.strip(): words.append((wd.start, wd.end, wd.word))
-            if not sg.words and sg.text.strip(): words.append((sg.start, sg.end, " " + sg.text.strip()))
+        g = groq_transcribe(w16, quality) if os.environ.get("VD_GROQ", "1") == "1" else None
+        if g:
+            words, src_lang = g; ASR_USED = "groq"
+            class _I: pass
+            info = _I(); info.language = src_lang
+        else:
+            ASR_USED = "local"
+            with _MLOCK:
+                load_asr()
+                try: src_lang = M.asr_small.detect_language(a16[:16000 * 30])[0]
+                except Exception as e: print("detect", e); src_lang = None
+                turbo = quality == "hq" or src_lang in ("hi", "ur", "bn", "ta", "te", "mr", "gu", "pa")
+                asr = load_asr(turbo)
+                segs, info = asr.transcribe(w16, batch_size=8, vad_filter=True, word_timestamps=True,
+                                            beam_size=5 if quality == "hq" else 1)
+                segs = list(segs)
+            words = []
+            for sg in segs:
+                for wd in (sg.words or []):
+                    if wd.word.strip(): words.append((wd.start, wd.end, wd.word))
+                if not sg.words and sg.text.strip(): words.append((sg.start, sg.end, " " + sg.text.strip()))
         if not words: raise RuntimeError("No speech found in this file")
         merged, cur = [], None
         for (a, b, t) in words:
@@ -392,7 +433,7 @@ def run_job(jid, src, lang, opts):
             out = f"{w}/out.mp3"; sh("ffmpeg", "-y", "-i", f"{w}/dubbed.wav", "-b:a", "192k", out)
         T["finalize"] = round(time.time() - ts, 1); T["total"] = round(time.time() - t0, 1)
         set_status(jid, state="done", stage="done", v=8, progress=100, msg="Done", eta_sec=0, file=os.path.basename(out),
-                   lines=lines, timings=T, src_lang=getattr(info, "language", None),
+                   lines=lines, timings=T, asr=ASR_USED, src_lang=getattr(info, "language", None),
                    speakers=[{"id": k, "gender": v["gender"]} for k, v in speakers.items()])
         for junk in ("in.wav", "in16.wav", "c.wav", "dubbed.wav"):
             try: os.remove(f"{w}/{junk}")
@@ -443,7 +484,9 @@ def cleanup_old(days=3):
 
 def warmup():
     try:
-        with _MLOCK: load_asr(); load_xtts()
+        with _MLOCK:
+            load_xtts()
+            if not os.path.exists(GROQ_KEY_FILE): load_asr()
         print("warmup: models loaded", flush=True)
     except Exception: traceback.print_exc()
 
@@ -509,7 +552,9 @@ async def preview_text(lang):
 
 def _xtts_preview(text, lang, speaker, path):
     import numpy as np, soundfile as sf
-    with _MLOCK:
+    if not _MLOCK.acquire(timeout=75):
+        raise TimeoutError("busy")
+    try:
         if os.path.exists(path): return
         m = load_xtts()
         sp = m.speaker_manager.speakers[speaker]
@@ -517,6 +562,8 @@ def _xtts_preview(text, lang, speaker, path):
                           temperature=0.7, enable_text_splitting=True)
         sf.write(path + ".tmp.wav", np.asarray(out["wav"], dtype=np.float32), 24000)
         os.replace(path + ".tmp.wav", path)
+    finally:
+        _MLOCK.release()
 
 @web.get("/preview")
 async def preview(lang: str = "hi", voice_id: str = ""):
@@ -536,6 +583,7 @@ async def preview(lang: str = "hi", voice_id: str = ""):
     if not os.path.exists(path):
         try: await asyncio.to_thread(_xtts_preview, text, lang, voice_id, path)
         except KeyError: raise HTTPException(404, "Unknown voice")
+        except TimeoutError: raise HTTPException(503, "Server is busy dubbing a video, try the preview again in a minute")
     return FileResponse(path, media_type="audio/wav")
 
 @web.post("/dub")
