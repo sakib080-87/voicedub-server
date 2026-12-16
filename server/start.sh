@@ -12,7 +12,7 @@ export PATH="$VD/bin:$PATH" COQUI_TOS_AGREED=1 HF_HOME="$VD/cache/hf" TTS_HOME="
        XDG_CACHE_HOME="$VD/cache" UV_PYTHON_INSTALL_DIR="$VD/python" UV_CACHE_DIR="$VD/cache/uv" VD_DATA="$VD/data" PYTHONUNBUFFERED=1
 LOG="$VD/logs/start.log"
 log(){ echo "[$(date -u +%FT%TZ)] $*" | tee -a "$LOG" >&2; }
-exec 9>"$VD/.start.lock"; flock -w 900 9 || { log "another start.sh is running"; }
+exec 9>"$VD/.start2.lock"; flock -w 600 9 || { log "another start.sh is running; exiting"; echo "PUBLIC_URL=$(cat "$VD/public_url.txt" 2>/dev/null)"; exit 0; }
 
 # 1) code update (best effort; keeps the old copy if GitHub is unreachable)
 if [ "${VD_NO_PULL:-0}" != 1 ]; then
@@ -61,7 +61,7 @@ else
     pkill -f "uvicorn app:app" 2>/dev/null; sleep 1
     log "starting uvicorn (fail count $n)"
     cd "$VD/app" && setsid nohup "$VD/venv/bin/uvicorn" app:app --host 0.0.0.0 --port 8000 --timeout-keep-alive 75 \
-       >>"$VD/logs/server.log" 2>&1 < /dev/null &
+       >>"$VD/logs/server.log" 2>&1 < /dev/null 9>&- &
     for i in $(seq 1 90); do healthy http://127.0.0.1:8000 && break; sleep 2; done
     healthy http://127.0.0.1:8000 && { log "uvicorn up"; echo 0 > "$UF"; } || log "uvicorn NOT healthy (see $VD/logs/server.log)"
   fi
@@ -79,7 +79,7 @@ if [ $NEED = 1 ]; then
   pkill -f "cloudflared tunnel" 2>/dev/null; sleep 1
   log "starting cloudflared"
   : > "$VD/logs/cf.log"
-  setsid nohup "$VD/bin/cloudflared" tunnel --no-autoupdate --url http://127.0.0.1:8000 >>"$VD/logs/cf.log" 2>&1 < /dev/null &
+  setsid nohup "$VD/bin/cloudflared" tunnel --no-autoupdate --url http://127.0.0.1:8000 >>"$VD/logs/cf.log" 2>&1 < /dev/null 9>&- &
   URL=""
   for i in $(seq 1 60); do URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$VD/logs/cf.log" | head -1); [ -n "$URL" ] && break; sleep 1; done
   if [ -n "$URL" ]; then
@@ -91,6 +91,6 @@ fi
 
 # 5) keeper: re-checks every minute and restarts uvicorn / the tunnel if they die (no API access needed from outside)
 if [ "${VD_IN_KEEPER:-0}" != 1 ] && [ -f "$VD/app/keeper.sh" ] && ! pgrep -f "vd/app/keeper.sh" >/dev/null; then
-  log "starting keeper"; setsid nohup bash "$VD/app/keeper.sh" >>"$VD/logs/keeper.log" 2>&1 < /dev/null &
+  log "starting keeper"; setsid nohup bash "$VD/app/keeper.sh" >>"$VD/logs/keeper.log" 2>&1 < /dev/null 9>&- &
 fi
 echo "PUBLIC_URL=${URL}"
