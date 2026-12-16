@@ -516,6 +516,13 @@ def root():
     return {"ok": True, "version": 3, "host": "lightning", "uptime_sec": int(time.time() - STARTED),
             "queue": Q.qsize(), "models_loaded": M.xtts is not None}
 
+@web.get("/debug")
+def debug():
+    import torch
+    ps = subprocess.run(["ps", "-eo", "pcpu,pmem,etimes,args", "--sort=-pcpu"], capture_output=True, text=True).stdout.splitlines()[:12]
+    return {"load": os.getloadavg(), "cpus": os.cpu_count(), "torch_threads": torch.get_num_threads(),
+            "top": [l[:160] for l in ps], "queue": Q.qsize()}
+
 @web.get("/languages")
 def languages():
     return [{"code": k, "name": v, "engine": "clone"} for k, v in XTTS_LANGS.items()] + \
